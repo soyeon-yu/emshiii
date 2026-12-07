@@ -12,10 +12,7 @@ from std_msgs.msg import Bool
 import motor
 
 
-# =========================================================
 # 안전 감지 설정
-# =========================================================
-
 DROPOUT_THRESHOLD_CM = 80.0
 
 RECOVERY_CONFIRM_COUNT = 3
@@ -26,9 +23,7 @@ CHECK_PERIOD = 0.1
 
 ESTOP_REPUBLISH_INTERVAL = 1.0
 
-# [수정] /app/follower_check_enable=True 신호가
-# 이 시간(초) 이상 끊기면 감시를 OFF로 되돌린다.
-# (bridge의 heartbeat 주기 0.5초보다 충분히 길게)
+# 감시 활성화 신호가 1.5초 동안 들어오지 않으면 감시 OFF
 ENABLE_TIMEOUT = 1.5
 
 PI_API_KEY = os.environ.get("PI_API_KEY", "")
@@ -40,16 +35,8 @@ ALERT_COOLDOWN_SEC = 3.0
 
 class FollowerSafetyNode(Node):
     """
-    초음파 측정은 항상 유지하지만,
-    이탈 판정(E-stop / 앱 경고)은 감시가 ON일 때만 한다.
-
-    - 기본값은 감시 OFF
-    - /app/follower_check_enable = True 신호가 계속 들어오는 동안만 ON
-      (신호가 ENABLE_TIMEOUT초 끊기면 자동으로 OFF)
-    - 거리 > 80cm 이면 /app/emergency_stop = True
-    - 거리 <= 80cm 상태가 연속 3회 확인되면
-      /app/emergency_stop = False
-    - 감시가 OFF로 바뀌는 순간, 걸려 있던 E-stop도 해제한다
+    초음파 센서로 사용자와의 거리를 확인하고,
+    일정 거리 이상 멀어지면 로봇을 정지시키는 노드
     """
 
     def __init__(self):
@@ -66,7 +53,7 @@ class FollowerSafetyNode(Node):
             self.check_sensor
         )
 
-        # 감시 ON/OFF 제어용 구독
+        # 감시 활성화 신호 구독
         self.enable_sub = self.create_subscription(
             Bool,
             "/app/follower_check_enable",
@@ -74,7 +61,7 @@ class FollowerSafetyNode(Node):
             10
         )
 
-        # [수정] 기본값 OFF
+        # 기본 감시 상태는 OFF
         self.enabled_until = 0.0
         self.check_disabled = True
 
@@ -101,10 +88,7 @@ class FollowerSafetyNode(Node):
             "(follower_check_enable=True 수신 중에만 ON)"
         )
 
-        # -------------------------------------------------
-        # 노드 시작과 동시에 초음파 측정 시작
-        # (측정은 항상 켜두고, 판정만 enable 신호로 제어)
-        # -------------------------------------------------
+        # 노드 시작 시 초음파 센서 측정 시작
         start_ok = motor.send_sensor_start()
 
         if start_ok:
@@ -129,14 +113,14 @@ class FollowerSafetyNode(Node):
 
 
     def enable_callback(self, msg):
-        # [수정] True 신호가 계속 와야 감시가 유지된다.
+        # True 신호가 들어오면 감시 유지 시간 갱신
         if msg.data:
             self.enabled_until = (
                 time.monotonic()
                 + ENABLE_TIMEOUT
             )
         else:
-            # False: 즉시 감시 OFF
+            # False 수신 시 즉시 감시 OFF
             self.enabled_until = 0.0
 
 
@@ -161,6 +145,7 @@ class FollowerSafetyNode(Node):
     def send_alert(self, distance_cm):
         now = time.time()
 
+        # 알림 중복 전송 방지
         if (
             now - self.last_alert_sent_at
             < ALERT_COOLDOWN_SEC
@@ -206,16 +191,13 @@ class FollowerSafetyNode(Node):
         if not self.sensing_enabled:
             return
 
-        # =================================================
-        # 감시 ON/OFF 확인
-        # =================================================
-        # [수정] enabled_until 이전일 때만 감시 ON
+        # 감시 활성화 시간 확인
         disabled = (
             time.monotonic()
             >= self.enabled_until
         )
 
-        # 상태가 바뀐 순간 한 번만 처리
+        # 감시 상태가 변경되면 관련 상태 초기화
         if disabled != self.check_disabled:
             self.check_disabled = disabled
             self.recovery_streak = 0
@@ -226,7 +208,7 @@ class FollowerSafetyNode(Node):
                     "추종자 이탈 감시 OFF"
                 )
 
-                # 꺼지는 순간 한 번만, 내부 상태와 무관하게 E-stop 해제
+                # 감시 종료 시 긴급정지 해제
                 self.is_dropped_out = False
                 self.publish_estop(False)
             else:
@@ -235,21 +217,18 @@ class FollowerSafetyNode(Node):
                 )
 
         if disabled:
-            # 감시 OFF: 이탈 판정은 하지 않는다.
-            # (초음파 측정 자체는 계속 유지됨)
             return
 
-        # motor.py 수정본:
-        # distance_cm, age_sec 두 값만 반환
+        # 초음파 센서 거리 및 데이터 수신 경과 시간 확인
         distance_cm, age_sec = (
             motor.get_sensor_data()
         )
 
-        # 아직 SENSOR 데이터를 한 번도 받지 못한 상태
+        # 아직 수신된 센서 데이터가 없는 경우
         if age_sec == float("inf"):
             return
 
-        # 마지막 센서값이 너무 오래된 경우
+        # 센서 데이터 수신이 일정 시간 이상 끊긴 경우
         if age_sec > SENSOR_DATA_TIMEOUT:
             now = time.monotonic()
 
@@ -266,7 +245,7 @@ class FollowerSafetyNode(Node):
 
             return
 
-        # 같은 SENSOR 샘플을 0.1초 timer가 중복 처리하지 않도록 방지
+        # 동일한 센서 데이터의 중복 처리 방지
         sample_time = (
             time.monotonic()
             - age_sec
@@ -283,7 +262,7 @@ class FollowerSafetyNode(Node):
 
         self.last_processed_sample_time = sample_time
 
-        # ESP32에서 SENSOR,NA가 온 경우
+        # 거리 측정에 실패한 경우
         if distance_cm is None:
             self.get_logger().warning(
                 "초음파 거리 측정 실패"
@@ -298,9 +277,7 @@ class FollowerSafetyNode(Node):
             distance_cm > DROPOUT_THRESHOLD_CM
         )
 
-        # =================================================
-        # 80cm 초과 → 즉시 긴급정지
-        # =================================================
+        # 80cm 초과 시 긴급정지
         if dropout_detected:
             self.recovery_streak = 0
 
@@ -320,7 +297,7 @@ class FollowerSafetyNode(Node):
                 )
 
             else:
-                # 이미 E-stop 중이어도 주기적으로 True 재발행
+                # 긴급정지 상태 유지 및 주기적 재발행
                 now = time.monotonic()
 
                 if (
@@ -331,9 +308,7 @@ class FollowerSafetyNode(Node):
 
             return
 
-        # =================================================
-        # 80cm 이하 → 연속 확인 후 긴급정지 해제
-        # =================================================
+        # 80cm 이하 상태가 3회 연속 확인되면 긴급정지 해제
         if self.is_dropped_out:
             self.recovery_streak += 1
 
